@@ -49,6 +49,14 @@ export function DashboardRoomsView({ store }) {
   const [expenseParticipantIds, setExpenseParticipantIds] = useState([]);
   const [expenseSaving, setExpenseSaving] = useState(false);
   const [expenseError, setExpenseError] = useState('');
+  const [editingExpenseId, setEditingExpenseId] = useState('');
+  const [editExpenseDescription, setEditExpenseDescription] = useState('');
+  const [editExpenseAmount, setEditExpenseAmount] = useState('');
+  const [editExpensePayerId, setEditExpensePayerId] = useState('');
+  const [editExpenseParticipantIds, setEditExpenseParticipantIds] = useState([]);
+  const [editExpenseSaving, setEditExpenseSaving] = useState(false);
+  const [editExpenseError, setEditExpenseError] = useState('');
+  const [rentPaymentLoadingId, setRentPaymentLoadingId] = useState('');
   const [transferLoadingId, setTransferLoadingId] = useState('');
   const [transferError, setTransferError] = useState('');
   const [rentAssignmentPrompt, setRentAssignmentPrompt] = useState(null);
@@ -282,6 +290,67 @@ export function DashboardRoomsView({ store }) {
       setExpenseError(err.message);
     } finally {
       setExpenseSaving(false);
+    }
+  };
+
+  const startEditingExpense = (expense) => {
+    setEditingExpenseId(expense.id);
+    setEditExpenseDescription(expense.description);
+    setEditExpenseAmount(String(expense.amount));
+    setEditExpensePayerId(expense.payerId);
+    setEditExpenseParticipantIds(expense.participants.map((participant) => participant.userId));
+    setEditExpenseError('');
+  };
+
+  const handleUpdateExpense = async (e) => {
+    e.preventDefault();
+    setEditExpenseError('');
+    setEditExpenseSaving(true);
+    try {
+      await store.updateExpense({
+        expenseId: editingExpenseId,
+        description: editExpenseDescription,
+        amount: editExpenseAmount,
+        payerUserId: editExpensePayerId,
+        participantUserIds: editExpenseParticipantIds,
+      });
+      setEditingExpenseId('');
+    } catch (err) {
+      setEditExpenseError(err.message);
+    } finally {
+      setEditExpenseSaving(false);
+    }
+  };
+
+  const toggleEditExpenseParticipant = (userId) => {
+    setEditExpenseParticipantIds((selected) =>
+      selected.includes(userId)
+        ? selected.filter((selectedId) => selectedId !== userId)
+        : [...selected, userId]
+    );
+  };
+
+  const handleRentPaymentToggle = async (allocation) => {
+    if (
+      allocation.isPaid &&
+      !window.confirm(
+        'Ten czynsz został już oznaczony jako opłacony. Czy na pewno chcesz cofnąć oznaczenie płatności?'
+      )
+    ) {
+      return;
+    }
+
+    setRentPaymentLoadingId(allocation.tenantId);
+    setRentError('');
+    try {
+      await store.setRentPayment({
+        tenantUserId: allocation.tenantId,
+        paid: !allocation.isPaid,
+      });
+    } catch (err) {
+      setRentError(err.message);
+    } finally {
+      setRentPaymentLoadingId('');
     }
   };
 
@@ -578,7 +647,7 @@ export function DashboardRoomsView({ store }) {
               <div>
                 <h2 className="text-lg font-bold text-slate-900">Bilanse lokatorów</h2>
                 <p className="mt-1 text-xs text-slate-600">
-                  Bilans uwzględnia kwoty zapłacone i udziały w wydatkach.
+                  Bilans uwzględnia wspólne wydatki, należny czynsz i oznaczone wpłaty.
                 </p>
               </div>
               {balances?.length ? (
@@ -620,25 +689,120 @@ export function DashboardRoomsView({ store }) {
               {expenses?.length ? (
                 <ul className="divide-y divide-slate-200">
                   {expenses.map((expense) => (
-                    <li key={expense.id} className="space-y-1 py-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-900">
-                          {expense.description}
-                        </span>
-                        <span className="font-bold text-slate-900">
-                          {Number(expense.amount).toFixed(2)} zł
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-600">
-                        Zapłacił: {expense.payerName}
-                      </p>
-                      <ul className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600">
-                        {expense.participants.map((participant) => (
-                          <li key={participant.userId}>
-                            {participant.name}: {Number(participant.amountOwed).toFixed(2)} zł
-                          </li>
-                        ))}
-                      </ul>
+                    <li key={expense.id} className="space-y-2 py-3">
+                      {editingExpenseId === expense.id ? (
+                        <form onSubmit={handleUpdateExpense} className="space-y-3">
+                          <Input
+                            id={`edit-expense-description-${expense.id}`}
+                            label="Opis"
+                            value={editExpenseDescription}
+                            onChange={(e) => setEditExpenseDescription(e.target.value)}
+                            maxLength="200"
+                            required
+                          />
+                          <Input
+                            id={`edit-expense-amount-${expense.id}`}
+                            label="Kwota (zł)"
+                            type="number"
+                            min="0.01"
+                            step="0.01"
+                            value={editExpenseAmount}
+                            onChange={(e) => setEditExpenseAmount(e.target.value)}
+                            required
+                          />
+                          <div className="space-y-1.5">
+                            <label
+                              htmlFor={`edit-expense-payer-${expense.id}`}
+                              className="block text-sm font-semibold text-slate-900"
+                            >
+                              Płatnik
+                            </label>
+                            <select
+                              id={`edit-expense-payer-${expense.id}`}
+                              value={editExpensePayerId}
+                              onChange={(e) => setEditExpensePayerId(e.target.value)}
+                              required
+                              className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                            >
+                              {members.map((member) => (
+                                <option key={member.userId} value={member.userId}>
+                                  {member.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <fieldset className="space-y-2">
+                            <legend className="text-sm font-semibold text-slate-900">
+                              Uczestnicy
+                            </legend>
+                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                              {members.map((member) => (
+                                <label
+                                  key={member.userId}
+                                  className="flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-800"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={editExpenseParticipantIds.includes(member.userId)}
+                                    onChange={() => toggleEditExpenseParticipant(member.userId)}
+                                    className="h-4 w-4 accent-indigo-700"
+                                  />
+                                  <span className="truncate">{member.name}</span>
+                                </label>
+                              ))}
+                            </div>
+                          </fieldset>
+                          {editExpenseError && (
+                            <p role="alert" className="text-sm font-semibold text-rose-700">
+                              {editExpenseError}
+                            </p>
+                          )}
+                          <div className="flex flex-wrap gap-2">
+                            <Button type="submit" disabled={editExpenseSaving}>
+                              {editExpenseSaving ? 'Zapisywanie...' : 'Zapisz zmiany'}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              disabled={editExpenseSaving}
+                              onClick={() => setEditingExpenseId('')}
+                            >
+                              Anuluj
+                            </Button>
+                          </div>
+                        </form>
+                      ) : (
+                        <>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900">
+                              {expense.description}
+                            </span>
+                            <span className="font-bold text-slate-900">
+                              {Number(expense.amount).toFixed(2)} zł
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-600">
+                            Zapłacił: {expense.payerName}
+                          </p>
+                          <ul className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600">
+                            {expense.participants.map((participant) => (
+                              <li key={participant.userId}>
+                                {participant.name}: {Number(participant.amountOwed).toFixed(2)} zł
+                              </li>
+                            ))}
+                          </ul>
+                          {isAdmin && (
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              className="min-h-9 px-3 py-1 text-xs"
+                              onClick={() => startEditingExpense(expense)}
+                            >
+                              Edytuj wydatek
+                            </Button>
+                          )}
+                        </>
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -655,8 +819,8 @@ export function DashboardRoomsView({ store }) {
           <div>
             <h2 className="text-lg font-bold text-slate-900">Czynsz i rozliczenie</h2>
             <p className="mt-1 text-xs text-slate-600">
-              Koszt jest dzielony proporcjonalnie do metrażu przypisanych pokoi. Zmiany
-              czynszu, metrażu i przypisań obowiązują od następnego okresu.
+              Koszt jest dzielony proporcjonalnie do metrażu przypisanych pokoi. Zmiana
+              czynszu lub okresu przelicza bieżące rozliczenie.
             </p>
           </div>
 
@@ -688,8 +852,7 @@ export function DashboardRoomsView({ store }) {
                   onChange={(e) =>
                     setBillingStartDay(e.target.value === 'calendar' ? '1' : '10')
                   }
-                  disabled={Boolean(rent?.settings)}
-                  className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 disabled:bg-slate-100"
+                  className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                 >
                   <option value="calendar">Miesiąc kalendarzowy</option>
                   <option value="custom">Cykliczny od wybranego dnia</option>
@@ -703,7 +866,6 @@ export function DashboardRoomsView({ store }) {
                     max="28"
                     value={billingStartDay}
                     onChange={(e) => setBillingStartDay(e.target.value)}
-                    disabled={Boolean(rent?.settings)}
                     required
                   />
                 )}
@@ -714,6 +876,12 @@ export function DashboardRoomsView({ store }) {
               {rentError && (
                 <p role="alert" className="text-sm font-semibold text-rose-700 sm:col-span-3">
                   {rentError}
+                </p>
+              )}
+              {rent?.settings && (
+                <p className="text-xs text-slate-600 sm:col-span-3">
+                  Zmiana kwoty lub dnia cyklu przelicza bieżący okres. Jeśli zmieni się należność
+                  lokatora, jego status opłacenia zostanie wyzerowany.
                 </p>
               )}
             </form>
@@ -754,6 +922,7 @@ export function DashboardRoomsView({ store }) {
                                 kind: 'current-period',
                                 tenantId: tenant.tenantId,
                                 roomId: assignedRoom.id,
+                                includeInCurrentRent: false,
                               })
                             }
                           >
@@ -784,22 +953,45 @@ export function DashboardRoomsView({ store }) {
                       <span className="shrink-0 font-bold text-slate-900">
                         {Number(allocation.amount).toFixed(2)} zł
                       </span>
-                      {isAdmin && (
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          className="min-h-9 px-2.5 py-1 text-xs"
-                          onClick={() =>
-                            setRentAssignmentPrompt({
-                              kind: 'current-period',
-                              tenantId: allocation.tenantId,
-                              roomId: allocation.roomId,
-                            })
-                          }
-                        >
-                          Edytuj udział
-                        </Button>
-                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant={allocation.isPaid ? 'success' : 'neutral'}>
+                          {allocation.isPaid ? 'Opłacono' : 'Nieopłacono'}
+                        </Badge>
+                        {isAdmin && (
+                          <>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              className="min-h-9 px-2.5 py-1 text-xs"
+                              onClick={() =>
+                                setRentAssignmentPrompt({
+                                  kind: 'current-period',
+                                  tenantId: allocation.tenantId,
+                                  roomId: allocation.roomId,
+                                  includeInCurrentRent: true,
+                                })
+                              }
+                            >
+                              Edytuj udział
+                            </Button>
+                          </>
+                        )}
+                        {(isAdmin || allocation.tenantId === currentUserId) && (
+                          <Button
+                            type="button"
+                            variant={allocation.isPaid ? 'danger' : 'primary'}
+                            className="min-h-9 px-2.5 py-1 text-xs"
+                            disabled={rentPaymentLoadingId === allocation.tenantId}
+                            onClick={() => handleRentPaymentToggle(allocation)}
+                          >
+                            {rentPaymentLoadingId === allocation.tenantId
+                              ? 'Zapisywanie...'
+                              : allocation.isPaid
+                                ? 'Cofnij opłacenie'
+                                : 'Opłać'}
+                          </Button>
+                        )}
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -1246,25 +1438,40 @@ export function DashboardRoomsView({ store }) {
               >
                 Anuluj
               </Button>
-              <Button
-                type="button"
-                variant="secondary"
-                onClick={() => chooseRentAssignment(false)}
-                disabled={rentAssignmentSaving}
-              >
-                {rentAssignmentSaving
-                  ? 'Zapisywanie...'
-                  : rentAssignmentPrompt.kind === 'current-period'
-                    ? 'Wyłącz z bieżącego czynszu'
-                    : 'Przypisz bez bieżącego czynszu'}
-              </Button>
-              <Button
-                type="button"
-                onClick={() => chooseRentAssignment(true)}
-                disabled={rentAssignmentSaving}
-              >
-                {rentAssignmentSaving ? 'Zapisywanie...' : 'Uwzględnij w czynszu'}
-              </Button>
+              {rentAssignmentPrompt.kind === 'current-period' ? (
+                <Button
+                  type="button"
+                  variant={rentAssignmentPrompt.includeInCurrentRent ? 'secondary' : 'primary'}
+                  onClick={() =>
+                    chooseRentAssignment(!rentAssignmentPrompt.includeInCurrentRent)
+                  }
+                  disabled={rentAssignmentSaving}
+                >
+                  {rentAssignmentSaving
+                    ? 'Zapisywanie...'
+                    : rentAssignmentPrompt.includeInCurrentRent
+                      ? 'Wyłącz z bieżącego czynszu'
+                      : 'Uwzględnij w czynszu'}
+                </Button>
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={() => chooseRentAssignment(false)}
+                    disabled={rentAssignmentSaving}
+                  >
+                    {rentAssignmentSaving ? 'Zapisywanie...' : 'Przypisz bez bieżącego czynszu'}
+                  </Button>
+                  <Button
+                    type="button"
+                    onClick={() => chooseRentAssignment(true)}
+                    disabled={rentAssignmentSaving}
+                  >
+                    {rentAssignmentSaving ? 'Zapisywanie...' : 'Uwzględnij w czynszu'}
+                  </Button>
+                </>
+              )}
             </div>
           </section>
         </div>

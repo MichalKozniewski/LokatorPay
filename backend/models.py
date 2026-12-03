@@ -154,6 +154,18 @@ class RentPeriodExclusion(Base):
     tenant_user_id = Column(String(36), primary_key=True)
 
 
+class RentPayment(Base):
+    __tablename__ = "rent_payments"
+
+    period_id = Column(
+        String(36),
+        ForeignKey("rent_periods.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    tenant_user_id = Column(String(36), primary_key=True)
+    paid_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
 class Expense(Base):
     __tablename__ = "expenses"
     __table_args__ = (
@@ -205,3 +217,20 @@ class TransferPayment(Base):
     to_name = Column(String(120), nullable=False)
     amount = Column(Numeric(10, 2), nullable=False)
     completed_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class RentPaymentTransfer(Base):
+    __tablename__ = "rent_payment_transfers"
+
+    transfer_payment_id = Column(
+        String(36),
+        ForeignKey("transfer_payments.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    period_id = Column(
+        String(36),
+        ForeignKey("rent_periods.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    tenant_user_id = Column(String(36), nullable=False)
+    rent_amount = Column(Numeric(10, 2), nullable=False)

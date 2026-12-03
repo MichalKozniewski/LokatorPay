@@ -23,9 +23,11 @@ from models import (
     RentPeriod,
     RentAllocation,
     RentPeriodExclusion,
+    RentPayment,
     Expense,
     ExpenseShare,
     TransferPayment,
+    RentPaymentTransfer,
 )
 from security import hash_password, verify_password, create_access_token, get_current_user
 Base.metadata.create_all(bind=engine)
@@ -147,6 +149,17 @@ class CreateExpenseRequest(BaseModel):
     participant_user_ids: list[str]
 
 
+class UpdateExpenseRequest(BaseModel):
+    description: str
+    amount: Decimal
+    payer_user_id: str
+    participant_user_ids: list[str]
+
+
+class UpdateRentPaymentRequest(BaseModel):
+    paid: bool
+
+
 class CompleteTransferRequest(BaseModel):
     recipient_user_id: str
     amount: Decimal
@@ -265,9 +278,16 @@ def ensure_current_rent_period(
         Room.tenant_user_id.asc(), Room.id.asc()
     ).all()
 
+    previous_allocations = {
+        row.tenant_user_id: Decimal(row.amount)
+        for row in db.query(RentAllocation)
+        .filter(RentAllocation.period_id == period.id)
+        .all()
+    }
     db.query(RentAllocation).filter(
         RentAllocation.period_id == period.id
     ).delete(synchronize_session=False)
+    amounts_by_tenant = {}
     total_area = sum((room.area_m2 for room, _ in assigned_rooms), Decimal("0"))
     if assigned_rooms and total_area > 0:
         total_cents = int(Decimal(period.rent_amount).quantize(Decimal("0.01")) * 100)
@@ -298,6 +318,8 @@ def ensure_current_rent_period(
         for item in allocations:
             room = item["room"]
             tenant = item["tenant"]
+            amount = Decimal(cents_by_room[room.id]) / 100
+            amounts_by_tenant[tenant.id] = amount
             db.add(
                 RentAllocation(
                     period_id=period.id,
@@ -307,9 +329,23 @@ def ensure_current_rent_period(
                     room_id=room.id,
                     room_name=room.name,
                     area_m2=room.area_m2,
-                    amount=Decimal(cents_by_room[room.id]) / 100,
+                    amount=amount,
                 )
             )
+    changed_tenants = {
+        tenant_id
+        for tenant_id in previous_allocations.keys() | amounts_by_tenant.keys()
+        if previous_allocations.get(tenant_id) != amounts_by_tenant.get(tenant_id)
+    }
+    if changed_tenants:
+        db.query(RentPayment).filter(
+            RentPayment.period_id == period.id,
+            RentPayment.tenant_user_id.in_(changed_tenants),
+        ).delete(synchronize_session=False)
+        db.query(RentPaymentTransfer).filter(
+            RentPaymentTransfer.period_id == period.id,
+            RentPaymentTransfer.tenant_user_id.in_(changed_tenants),
+        ).delete(synchronize_session=False)
     try:
         db.commit()
     except IntegrityError:
@@ -357,6 +393,12 @@ def serialize_rent_state(db: Session, apartment_id: str) -> dict | None:
     allocations = []
     excluded_tenants = []
     if period:
+        paid_tenant_ids = {
+            row.tenant_user_id
+            for row in db.query(RentPayment)
+            .filter(RentPayment.period_id == period.id)
+            .all()
+        }
         allocation_rows = (
             db.query(RentAllocation)
             .filter(RentAllocation.period_id == period.id)
@@ -380,6 +422,7 @@ def serialize_rent_state(db: Session, apartment_id: str) -> dict | None:
                     else 0
                 ),
                 "amount": float(row.amount),
+                "isPaid": row.tenant_user_id in paid_tenant_ids,
             }
             for row in allocation_rows
         ]
@@ -559,6 +602,18 @@ def serialize_expense_state(
         .order_by(TransferPayment.completed_at.desc(), TransferPayment.id.desc())
         .all()
     )
+    rent_payment_transfer_amounts = {
+        row.transfer_payment_id: Decimal(row.rent_amount)
+        for row in (
+            db.query(RentPaymentTransfer)
+            .join(
+                TransferPayment,
+                RentPaymentTransfer.transfer_payment_id == TransferPayment.id,
+            )
+            .filter(TransferPayment.apartment_id == apartment_id)
+            .all()
+        )
+    }
 
     balances: dict[str, dict] = {}
     member_rows = (
@@ -622,6 +677,69 @@ def serialize_expense_state(
             }
         )
 
+    rent_period = ensure_current_rent_period(db, apartment_id)
+    if rent_period:
+        rent_payer_membership = (
+            db.query(ApartmentMember, User)
+            .join(User, ApartmentMember.user_id == User.id)
+            .filter(
+                ApartmentMember.apartment_id == apartment_id,
+                ApartmentMember.role == "admin",
+            )
+            .first()
+        )
+        if not rent_payer_membership:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Nie można rozliczyć czynszu bez administratora lokalu.",
+            )
+        _, rent_payer = rent_payer_membership
+        rent_allocations = (
+            db.query(RentAllocation)
+            .filter(RentAllocation.period_id == rent_period.id)
+            .all()
+        )
+        if rent_allocations:
+            balances.setdefault(
+                rent_payer.id,
+                {
+                    "userId": rent_payer.id,
+                    "name": rent_payer.name,
+                    "email": rent_payer.email,
+                    "balance": Decimal("0"),
+                },
+            )
+            balances[rent_payer.id]["balance"] += Decimal(rent_period.rent_amount)
+
+        rent_allocations_by_tenant = {
+            allocation.tenant_user_id: allocation
+            for allocation in rent_allocations
+        }
+        for allocation in rent_allocations:
+            balances.setdefault(
+                allocation.tenant_user_id,
+                {
+                    "userId": allocation.tenant_user_id,
+                    "name": allocation.tenant_name,
+                    "email": allocation.tenant_email,
+                    "balance": Decimal("0"),
+                },
+            )
+            balances[allocation.tenant_user_id]["balance"] -= Decimal(allocation.amount)
+
+        rent_payments = (
+            db.query(RentPayment)
+            .filter(RentPayment.period_id == rent_period.id)
+            .all()
+        )
+        for payment in rent_payments:
+            allocation = rent_allocations_by_tenant.get(payment.tenant_user_id)
+            if not allocation:
+                continue
+            paid_amount = Decimal(allocation.amount)
+            balances[payment.tenant_user_id]["balance"] += paid_amount
+            balances[rent_payer.id]["balance"] -= paid_amount
+
     serialized_completed_payments = []
     for payment in completed_payments:
         balances.setdefault(
@@ -642,8 +760,13 @@ def serialize_expense_state(
                 "balance": Decimal("0"),
             },
         )
-        balances[payment.from_user_id]["balance"] += Decimal(payment.amount)
-        balances[payment.to_user_id]["balance"] -= Decimal(payment.amount)
+        expense_transfer_amount = (
+            Decimal(payment.amount)
+            - rent_payment_transfer_amounts.get(payment.id, Decimal("0"))
+        )
+        if expense_transfer_amount > 0:
+            balances[payment.from_user_id]["balance"] += expense_transfer_amount
+            balances[payment.to_user_id]["balance"] -= expense_transfer_amount
         serialized_completed_payments.append(
             {
                 "id": payment.id,
@@ -1014,13 +1137,8 @@ def update_rent_settings(
         .first()
     )
     if settings:
-        if settings.billing_start_day != data.billing_start_day:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Cykl rozliczeniowy nie może być zmieniony po jego skonfigurowaniu.",
-            )
-        ensure_current_rent_period(db, apartment_id)
         settings.rent_amount = data.rent_amount
+        settings.billing_start_day = data.billing_start_day
         settings.updated_at = datetime.now(timezone.utc)
     else:
         settings = RentSettings(
@@ -1030,9 +1148,153 @@ def update_rent_settings(
         )
         db.add(settings)
     db.commit()
+    period = ensure_current_rent_period(db, apartment_id)
+    if period and period.rent_amount != data.rent_amount:
+        period.rent_amount = data.rent_amount
+        db.commit()
+        ensure_current_rent_period(db, apartment_id)
 
     apartment = db.query(Apartment).filter(Apartment.id == apartment_id).first()
     return serialize_apartment_state(db, apartment, "admin")
+
+
+@app.put("/api/apartments/{apartment_id}/rent/payments/{tenant_user_id}")
+def update_rent_payment(
+    apartment_id: str,
+    tenant_user_id: str,
+    data: UpdateRentPaymentRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    membership = require_member(db, apartment_id, current_user.id)
+    if membership.role != "admin" and tenant_user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Lokator może aktualizować wyłącznie swój status opłacenia czynszu.",
+        )
+    period = ensure_current_rent_period(db, apartment_id)
+    if not period:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Bieżący okres czynszu nie ma jeszcze przypisanych lokatorów.",
+        )
+
+    allocation = (
+        db.query(RentAllocation)
+        .filter(
+            RentAllocation.period_id == period.id,
+            RentAllocation.tenant_user_id == tenant_user_id,
+        )
+        .first()
+    )
+    if not allocation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Lokator nie ma udziału w bieżącym czynszu.",
+        )
+
+    payment = (
+        db.query(RentPayment)
+        .filter(
+            RentPayment.period_id == period.id,
+            RentPayment.tenant_user_id == tenant_user_id,
+        )
+        .first()
+    )
+    if data.paid and not payment:
+        db.add(
+            RentPayment(
+                period_id=period.id,
+                tenant_user_id=tenant_user_id,
+                paid_at=datetime.now(timezone.utc),
+            )
+        )
+    elif not data.paid:
+        rent_payment_transfers = (
+            db.query(RentPaymentTransfer)
+            .filter(
+                RentPaymentTransfer.period_id == period.id,
+                RentPaymentTransfer.tenant_user_id == tenant_user_id,
+            )
+            .all()
+        )
+        if payment and not rent_payment_transfers:
+            rent_payer = (
+                db.query(ApartmentMember)
+                .filter(
+                    ApartmentMember.apartment_id == apartment_id,
+                    ApartmentMember.role == "admin",
+                )
+                .first()
+            )
+            if rent_payer:
+                period_start = datetime.combine(
+                    period.starts_on,
+                    datetime.min.time(),
+                    tzinfo=timezone.utc,
+                )
+                possible_transfers = (
+                    db.query(TransferPayment)
+                    .filter(
+                        TransferPayment.apartment_id == apartment_id,
+                        TransferPayment.from_user_id == tenant_user_id,
+                        TransferPayment.to_user_id == rent_payer.user_id,
+                        TransferPayment.completed_at >= period_start,
+                        TransferPayment.amount >= allocation.amount,
+                    )
+                    .all()
+                )
+
+                def to_utc(value: datetime) -> datetime:
+                    return (
+                        value.replace(tzinfo=timezone.utc)
+                        if value.tzinfo is None
+                        else value.astimezone(timezone.utc)
+                    )
+
+                matching_transfers = [
+                    transfer
+                    for transfer in possible_transfers
+                    if abs(
+                        (
+                            to_utc(transfer.completed_at)
+                            - to_utc(payment.paid_at)
+                        ).total_seconds()
+                    )
+                    <= 5
+                ]
+                if len(matching_transfers) == 1:
+                    transfer = matching_transfers[0]
+                    legacy_link = RentPaymentTransfer(
+                        transfer_payment_id=transfer.id,
+                        period_id=period.id,
+                        tenant_user_id=tenant_user_id,
+                        rent_amount=allocation.amount,
+                    )
+                    db.add(legacy_link)
+                    db.flush()
+                    rent_payment_transfers = [legacy_link]
+        for rent_transfer in rent_payment_transfers:
+            transfer = (
+                db.query(TransferPayment)
+                .filter(TransferPayment.id == rent_transfer.transfer_payment_id)
+                .first()
+            )
+            if transfer:
+                remaining_amount = Decimal(transfer.amount) - Decimal(
+                    rent_transfer.rent_amount
+                )
+                if remaining_amount > 0:
+                    transfer.amount = remaining_amount
+                else:
+                    db.delete(transfer)
+            db.delete(rent_transfer)
+        if payment:
+            db.delete(payment)
+    db.commit()
+
+    apartment = db.query(Apartment).filter(Apartment.id == apartment_id).first()
+    return serialize_apartment_state(db, apartment, membership.role)
 
 
 @app.post("/api/apartments/{apartment_id}/expenses", status_code=status.HTTP_201_CREATED)
@@ -1142,6 +1404,121 @@ def create_expense(
     return serialize_apartment_state(db, apartment, membership.role)
 
 
+@app.put("/api/apartments/{apartment_id}/expenses/{expense_id}")
+def update_expense(
+    apartment_id: str,
+    expense_id: str,
+    data: UpdateExpenseRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(db, apartment_id, current_user.id)
+    expense = (
+        db.query(Expense)
+        .filter(
+            Expense.id == expense_id,
+            Expense.apartment_id == apartment_id,
+        )
+        .first()
+    )
+    if not expense:
+        raise HTTPException(status_code=404, detail="Nie znaleziono wydatku.")
+
+    description = data.description.strip()
+    if not description:
+        raise HTTPException(status_code=400, detail="Podaj opis wydatku.")
+    if len(description) > 200:
+        raise HTTPException(
+            status_code=400,
+            detail="Opis wydatku może mieć maksymalnie 200 znaków.",
+        )
+    if not data.amount.is_finite() or data.amount < Decimal("0.01"):
+        raise HTTPException(
+            status_code=400,
+            detail="Kwota wydatku musi wynosić co najmniej 0,01 zł.",
+        )
+    if data.amount > Decimal("99999999.99"):
+        raise HTTPException(status_code=400, detail="Kwota wydatku przekracza dozwolony limit.")
+    if data.amount != data.amount.quantize(Decimal("0.01")):
+        raise HTTPException(
+            status_code=400,
+            detail="Kwota może mieć maksymalnie dwa miejsca po przecinku.",
+        )
+    if not data.payer_user_id:
+        raise HTTPException(status_code=400, detail="Wybierz płatnika.")
+    if not data.participant_user_ids:
+        raise HTTPException(
+            status_code=400,
+            detail="Wybierz co najmniej jednego uczestnika wydatku.",
+        )
+    if len(set(data.participant_user_ids)) != len(data.participant_user_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="Uczestnik może być wybrany tylko raz.",
+        )
+
+    payer = (
+        db.query(User)
+        .join(ApartmentMember, ApartmentMember.user_id == User.id)
+        .filter(
+            ApartmentMember.apartment_id == apartment_id,
+            User.id == data.payer_user_id,
+        )
+        .first()
+    )
+    if not payer:
+        raise HTTPException(status_code=400, detail="Płatnik musi należeć do tego lokalu.")
+
+    participant_rows = (
+        db.query(ApartmentMember, User)
+        .join(User, ApartmentMember.user_id == User.id)
+        .filter(
+            ApartmentMember.apartment_id == apartment_id,
+            ApartmentMember.user_id.in_(data.participant_user_ids),
+        )
+        .order_by(ApartmentMember.user_id.asc())
+        .all()
+    )
+    if len(participant_rows) != len(data.participant_user_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="Wszyscy uczestnicy muszą należeć do tego lokalu.",
+        )
+
+    total_cents = int(data.amount * 100)
+    base_cents, remainder_cents = divmod(total_cents, len(participant_rows))
+    expense.description = description
+    expense.amount = data.amount
+    expense.payer_user_id = payer.id
+    expense.payer_name = payer.name
+    expense.payer_email = payer.email
+    db.query(ExpenseShare).filter(ExpenseShare.expense_id == expense.id).delete(
+        synchronize_session=False
+    )
+    try:
+        for index, (_, participant) in enumerate(participant_rows):
+            share_cents = base_cents + (1 if index < remainder_cents else 0)
+            db.add(
+                ExpenseShare(
+                    expense_id=expense.id,
+                    participant_user_id=participant.id,
+                    participant_name=participant.name,
+                    participant_email=participant.email,
+                    amount_owed=Decimal(share_cents) / 100,
+                )
+            )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Nie udało się zaktualizować wydatku. Spróbuj ponownie.",
+        )
+
+    apartment = db.query(Apartment).filter(Apartment.id == apartment_id).first()
+    return serialize_apartment_state(db, apartment, "admin")
+
+
 @app.post("/api/apartments/{apartment_id}/settlements/complete")
 def complete_suggested_transfer(
     apartment_id: str,
@@ -1182,6 +1559,7 @@ def complete_suggested_transfer(
             detail="Ten przelew nie jest już aktualny. Odśwież saldo i sprawdź nowe propozycje.",
         )
 
+    rent_period = ensure_current_rent_period(db, apartment_id)
     payment = TransferPayment(
         apartment_id=apartment_id,
         from_user_id=current_user.id,
@@ -1192,6 +1570,53 @@ def complete_suggested_transfer(
     )
     db.add(payment)
     try:
+        db.flush()
+        if rent_period:
+            rent_payer = (
+                db.query(ApartmentMember)
+                .filter(
+                    ApartmentMember.apartment_id == apartment_id,
+                    ApartmentMember.role == "admin",
+                )
+                .first()
+            )
+            if rent_payer and matching_transfer["toUserId"] == rent_payer.user_id:
+                rent_allocation = (
+                    db.query(RentAllocation)
+                    .filter(
+                        RentAllocation.period_id == rent_period.id,
+                        RentAllocation.tenant_user_id == current_user.id,
+                    )
+                    .first()
+                )
+                rent_payment = (
+                    db.query(RentPayment)
+                    .filter(
+                        RentPayment.period_id == rent_period.id,
+                        RentPayment.tenant_user_id == current_user.id,
+                    )
+                    .first()
+                )
+                if (
+                    rent_allocation
+                    and data.amount >= Decimal(rent_allocation.amount)
+                    and not rent_payment
+                ):
+                    db.add(
+                        RentPayment(
+                            period_id=rent_period.id,
+                            tenant_user_id=current_user.id,
+                            paid_at=datetime.now(timezone.utc),
+                        )
+                    )
+                    db.add(
+                        RentPaymentTransfer(
+                            transfer_payment_id=payment.id,
+                            period_id=rent_period.id,
+                            tenant_user_id=current_user.id,
+                            rent_amount=rent_allocation.amount,
+                        )
+                    )
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -1322,6 +1747,16 @@ def leave_apartment(
         ).delete(synchronize_session=False)
         db.query(RentPeriodExclusion).filter(
             RentPeriodExclusion.period_id.in_(
+                db.query(RentPeriod.id).filter(RentPeriod.apartment_id == apartment_id)
+            )
+        ).delete(synchronize_session=False)
+        db.query(RentPaymentTransfer).filter(
+            RentPaymentTransfer.period_id.in_(
+                db.query(RentPeriod.id).filter(RentPeriod.apartment_id == apartment_id)
+            )
+        ).delete(synchronize_session=False)
+        db.query(RentPayment).filter(
+            RentPayment.period_id.in_(
                 db.query(RentPeriod.id).filter(RentPeriod.apartment_id == apartment_id)
             )
         ).delete(synchronize_session=False)

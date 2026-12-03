@@ -518,6 +518,41 @@ export function useStore() {
     setScopedData((prev) => ({ ...prev, ...updated }));
   };
 
+  const updateExpense = async ({
+    expenseId,
+    description,
+    amount,
+    payerUserId,
+    participantUserIds,
+  }) => {
+    if (!activeApartmentId) throw new Error('Brak wybranego lokalu.');
+    const updated = await apiFetch(
+      `/api/apartments/${activeApartmentId}/expenses/${expenseId}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          description,
+          amount: Number(amount),
+          payer_user_id: payerUserId,
+          participant_user_ids: participantUserIds,
+        }),
+      }
+    );
+    setScopedData((prev) => ({ ...prev, ...updated }));
+  };
+
+  const setRentPayment = async ({ tenantUserId, paid }) => {
+    if (!activeApartmentId) throw new Error('Brak wybranego lokalu.');
+    const updated = await apiFetch(
+      `/api/apartments/${activeApartmentId}/rent/payments/${tenantUserId}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ paid }),
+      }
+    );
+    setScopedData((prev) => ({ ...prev, ...updated }));
+  };
+
   const completeSuggestedTransfer = async ({ recipientUserId, amount }) => {
     if (!activeApartmentId) throw new Error('Brak wybranego lokalu.');
     const updated = await apiFetch(
@@ -558,6 +593,8 @@ export function useStore() {
     removeRoom,
     saveRentSettings,
     addExpense,
+    updateExpense,
+    setRentPayment,
     completeSuggestedTransfer,
   };
 }

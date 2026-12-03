@@ -41,11 +41,13 @@ Administrator może usunąć lokatora z lokalu albo przekazać swoją rolę jedn
 
 ## Czynsz proporcjonalny (FR-05, NFR-07)
 
-Administrator ustawia czynsz za okres rozliczeniowy. Domyślny jest miesiąc kalendarzowy; przy pierwszej konfiguracji można zamiast niego wybrać cykl powtarzany od wskazanego dnia miesiąca (1–28). Typ cyklu i dzień startu są stałe po zapisaniu konfiguracji, aby granice już rozpoczętych okresów nie zmieniały się wstecz.
+Administrator ustawia czynsz za okres rozliczeniowy. Domyślny jest miesiąc kalendarzowy; można też wybrać cykl powtarzany od wskazanego dnia miesiąca (1–28). Administrator może zmienić kwotę czynszu i cykl; zmiana aktualizuje bieżący okres i jego podział.
+
+Administrator wykłada czynsz za lokal. Udziały czynszowe są doliczane do bilansów lokatorów jako należności wobec administratora, więc pojawiają się też w proponowanych przelewach. Gdy lokator oznaczy swój udział jako opłacony, należność jest rozliczana i plan przelewów odświeża się.
 
 Udział i kwota są liczone tylko dla pokoi przypisanych lokatorom: udział = metraż przypisanego pokoju / suma metraży przypisanych pokoi. Pokoje nieprzypisane nie wchodzą do mianownika. Kwoty są rozdzielane w groszach metodą największych reszt, z deterministycznym rozstrzyganiem remisów, więc ich suma jest dokładnie równa czynszowi.
 
-Kwota czynszu i granice bieżącego okresu są zapisywane jako snapshot. Zmiana metrażu lub przypisania pokoju aktualizuje bieżący podział; wcześniejsze okresy pozostają niezmienione. Przy przypisaniu lokatora w trakcie okresu administrator wybiera, czy uwzględnić tę osobę w bieżącym czynszu. Jeśli ją wyłączy, pozostaje przypisana do pokoju, ale nie ponosi udziału w tym okresie; od następnego okresu przypisani lokatorzy są uwzględniani automatycznie. Administrator może później edytować udział tej osoby w bieżącym okresie z poziomu podsumowania czynszu. Czynsz za osoby uwzględnione w podziale nadal sumuje się dokładnie do pełnej kwoty okresu.
+Zmiana metrażu lub przypisania pokoju aktualizuje bieżący podział; wcześniejsze okresy pozostają niezmienione. Przy przypisaniu lokatora w trakcie okresu administrator wybiera, czy uwzględnić tę osobę w bieżącym czynszu. Jeśli ją wyłączy, pozostaje przypisana do pokoju, ale nie ponosi udziału w tym okresie; od następnego okresu przypisani lokatorzy są uwzględniani automatycznie. Administrator może później edytować udział tej osoby z podsumowania czynszu. Lokator może oznaczyć własny udział jako opłacony, a administrator może zarządzać statusem każdego lokatora. Cofnięcie oznaczenia wymaga potwierdzenia, że płatność była już oznaczona jako opłacona. Zmiana kwoty należności unieważnia wyłącznie statusy lokatorów, których kwota się zmieniła. To jest rejestr statusu, a nie integracja z bankiem. Czynsz za osoby uwzględnione w podziale nadal sumuje się dokładnie do pełnej kwoty okresu.
 
 Kod: interfejs i podsumowanie w `src/views/DashboardRoomsView.jsx`; zapis ustawień z frontendu w `src/store/useStore.js`; walidacja konfiguracji, granice cyklu i rozdział groszy w `backend/main.py`; tabele konfiguracji i snapshotów w `backend/models.py`.
 
@@ -53,13 +55,13 @@ Kod: interfejs i podsumowanie w `src/views/DashboardRoomsView.jsx`; zapis ustawi
 
 Każdy członek lokalu może dodać wydatek z opisem i kwotą, wskazać płatnika oraz uczestników. Koszt jest dzielony po równo tylko między zaznaczone osoby; lokator, który nie korzysta np. z Netflixa, może zostać odznaczony i nie zostanie obciążony tym wydatkiem. Pozostały grosz trafia do uczestników w deterministycznej kolejności. Płatnik może nie być uczestnikiem. Formularz jest widoczny od razu, domyślnie ustawia zalogowanego lokatora jako płatnika i zaznacza wszystkich członków, dzięki czemu typowy wydatek można zapisać bez nawigowania po dodatkowych widokach.
 
-Wydatek i udziały są zapisywane razem w jednej transakcji bazy danych. Po zapisie API zwraca odświeżoną listę wydatków i bilanse: wpłata płatnika pomniejszona o należne udziały, a suma bilansów pozostaje równa 0,00 zł. Formularz wymaga opisu, kwoty, płatnika i co najmniej jednego uczestnika. Wymóg czasu poniżej 30 sekund zależy od użytkownika i nie jest mierzony automatycznym testem.
+Wydatek i udziały są zapisywane razem w jednej transakcji bazy danych. Administrator może edytować opis, kwotę, płatnika i uczestników; po zapisie bilanse są odświeżane. Bilans to wpłata płatnika pomniejszona o należne udziały, a suma bilansów pozostaje równa 0,00 zł. Formularz wymaga opisu, kwoty, płatnika i co najmniej jednego uczestnika. Wymóg czasu poniżej 30 sekund zależy od użytkownika i nie jest mierzony automatycznym testem.
 
 Kod: formularz, historia wydatków i widok bilansów w `src/views/DashboardRoomsView.jsx`; klient API w `src/store/useStore.js`; walidacja, równy podział groszy i obliczanie bilansów w `backend/main.py`; tabele `Expense` i `ExpenseShare` w `backend/models.py`.
 
 ## Przelewy wyrównawcze (FR-08, NFR-01, NFR-07)
 
-Na podstawie aktualnych bilansów system proponuje plan z minimalną liczbą przelewów. Saldo ujemne oznacza kwotę do zapłaty, a dodatnie — kwotę do otrzymania. Dla przykładowych sald A = −30 zł, B = +20 zł i C = +10 zł plan wynosi A → B: 20 zł oraz A → C: 10 zł. Algorytm grupuje salda w podzbiory sumujące się do zera, a następnie dopasowuje dłużników do wierzycieli.
+Na podstawie aktualnych bilansów system proponuje plan z minimalną liczbą przelewów. Bilanse obejmują wspólne wydatki oraz należny, nieopłacony czynsz; ponieważ administrator wykłada czynsz, jest on odbiorcą należnych mu udziałów. Oznaczenie czynszu jako opłaconego lub zrealizowanie przelewu pokrywającego udział zmniejsza należność i natychmiast odświeża plan. Saldo ujemne oznacza kwotę do zapłaty, a dodatnie — kwotę do otrzymania. Dla przykładowych sald A = −30 zł, B = +20 zł i C = +10 zł plan wynosi A → B: 20 zł oraz A → C: 10 zł. Algorytm grupuje salda w podzbiory sumujące się do zera, a następnie dopasowuje dłużników do wierzycieli.
 
 Tylko wskazany nadawca może oznaczyć aktualną propozycję jako zrealizowaną. Zapis przelewu natychmiast aktualizuje bilanse i propozycje, a ostatnie potwierdzenia są widoczne w historii. Aplikacja zapisuje potwierdzenie użytkownika — nie wykonuje przelewu bankowego. Przykład akceptacyjny z sześcioma zadłużeniami zweryfikowano: wynik to dokładnie dwa przelewy, a obliczenie planu trwało poniżej 500 ms.
 
