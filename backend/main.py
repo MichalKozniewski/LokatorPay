@@ -2,6 +2,7 @@ import os
 import re
 import secrets
 import math
+import logging
 from decimal import Decimal
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlsplit
@@ -9,8 +10,9 @@ from fastapi import FastAPI, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, field_validator
+from sqlalchemy import text
 from sqlalchemy.orm import Session
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from database import Base, engine, get_db
 from models import (
@@ -28,11 +30,13 @@ from models import (
     ExpenseShare,
     TransferPayment,
     RentPaymentTransfer,
+    MeterReading,
 )
 from security import hash_password, verify_password, create_access_token, get_current_user
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="LokatorPay API", version="1.0.0")
+logger = logging.getLogger(__name__)
 
 ENV = os.getenv("ENV", "development").lower()
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -79,6 +83,20 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.get("/health", tags=["Monitoring"])
+def health_check():
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except (SQLAlchemyError, ImportError):
+        logger.exception("Health check failed while connecting to the database.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Service unavailable.",
+        )
+    return {"status": "ok"}
 
 
 # --- SCHEMATY PYDANTIC ---
@@ -163,6 +181,12 @@ class UpdateRentPaymentRequest(BaseModel):
 class CompleteTransferRequest(BaseModel):
     recipient_user_id: str
     amount: Decimal
+
+
+class CreateMeterReadingRequest(BaseModel):
+    meter_name: str
+    meter_type: str
+    value: Decimal
 
 
 # --- POMOCNICY AUTORYZACJI LOKALU (NFR-02) ---
@@ -1106,6 +1130,274 @@ def get_apartment_details(
     if not apt:
         raise HTTPException(status_code=404, detail="Nie znaleziono lokalu.")
     return serialize_apartment_state(db, apt, membership.role)
+
+
+@app.get("/api/apartments/{apartment_id}/history")
+def rent_event_impact(
+    amount: Decimal, tenant_id: str, viewer_id: str, admin_id: str | None, sign: int
+) -> Decimal:
+    """Wpływ naliczenia (sign=1) lub opłacenia (sign=-1) czynszu na saldo widza.
+    Lokator jest obciążany, administrator (który wykłada czynsz) uznawany."""
+    impact = Decimal("0")
+    if viewer_id == tenant_id:
+        impact -= amount
+    if viewer_id == admin_id:
+        impact += amount
+    return impact * sign
+def get_apartment_history(
+    apartment_id: str,
+    limit: int = 100,
+    offset: int = 0,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    require_member(db, apartment_id, current_user.id)
+    viewer_id = current_user.id
+    admin_row = (
+        db.query(ApartmentMember)
+        .filter(
+            ApartmentMember.apartment_id == apartment_id,
+            ApartmentMember.role == "admin",
+        )
+        .first()
+    )
+    admin_id = admin_row.user_id if admin_row else None
+    current_period = ensure_current_rent_period(db, apartment_id)
+    current_period_id = current_period.id if current_period else None
+    if limit < 1 or limit > 1000:
+        raise HTTPException(status_code=400, detail="Limit musi wynosić od 1 do 1000.")
+    if offset < 0 or offset > 10000:
+        raise HTTPException(status_code=400, detail="Offset musi wynosić od 0 do 10000.")
+
+    window_size = offset + limit + 1
+    expenses = (
+        db.query(Expense)
+        .filter(Expense.apartment_id == apartment_id)
+        .order_by(Expense.created_at.desc(), Expense.id.desc())
+        .limit(window_size)
+        .all()
+    )
+    expense_ids = [expense.id for expense in expenses]
+    shares_by_expense: dict[str, list[ExpenseShare]] = {}
+    if expense_ids:
+        shares = (
+            db.query(ExpenseShare)
+            .filter(ExpenseShare.expense_id.in_(expense_ids))
+            .order_by(ExpenseShare.participant_name.asc(), ExpenseShare.participant_user_id.asc())
+            .all()
+        )
+        for share in shares:
+            shares_by_expense.setdefault(share.expense_id, []).append(share)
+
+    rent_allocations = (
+        db.query(RentAllocation, RentPeriod)
+        .join(RentPeriod, RentAllocation.period_id == RentPeriod.id)
+        .filter(RentPeriod.apartment_id == apartment_id)
+        .order_by(RentPeriod.starts_on.desc(), RentAllocation.tenant_user_id.asc())
+        .limit(window_size)
+        .all()
+    )
+    rent_period_ids = list({period.id for _, period in rent_allocations})
+    rent_payments_by_tenant: dict[tuple[str, str], RentPayment] = {}
+    if rent_period_ids:
+        rent_payments = (
+            db.query(RentPayment)
+            .filter(RentPayment.period_id.in_(rent_period_ids))
+            .all()
+        )
+        rent_payments_by_tenant = {
+            (payment.period_id, payment.tenant_user_id): payment
+            for payment in rent_payments
+        }
+
+    completed_transfers = (
+        db.query(TransferPayment, RentPaymentTransfer)
+        .outerjoin(
+            RentPaymentTransfer,
+            RentPaymentTransfer.transfer_payment_id == TransferPayment.id,
+        )
+        .filter(TransferPayment.apartment_id == apartment_id)
+        .order_by(TransferPayment.completed_at.desc(), TransferPayment.id.desc())
+        .limit(window_size)
+        .all()
+    )
+    meter_readings = (
+        db.query(MeterReading)
+        .filter(MeterReading.apartment_id == apartment_id)
+        .order_by(MeterReading.created_at.desc(), MeterReading.id.desc())
+        .limit(window_size)
+        .all()
+    )
+    events = []
+    for expense in expenses:
+        participants = shares_by_expense.get(expense.id, [])
+        my_share = next(
+            (Decimal(s.amount_owed) for s in participants if s.participant_user_id == viewer_id),
+            Decimal("0"),
+        )
+        paid = Decimal(expense.amount) if expense.payer_user_id == viewer_id else Decimal("0")
+        events.append(
+            {
+                "id": f"expense:{expense.id}",
+                "type": "expense",
+                "createdAt": expense.created_at.isoformat(),
+                "title": expense.description,
+                "amount": float(expense.amount),
+                "actorName": expense.payer_name,
+                "details": [
+                    {"name": s.participant_name, "amount": float(s.amount_owed)}
+                    for s in participants
+                ],
+                "myImpact": float(paid - my_share),
+                "affectsBalance": True,
+            }
+        )
+
+    for allocation, period in rent_allocations:
+        paid = rent_payments_by_tenant.get((period.id, allocation.tenant_user_id))
+        # Do salda wchodzi tylko bieżący okres (zgodnie z serialize_expense_state)
+        counts = period.id == current_period_id
+        amount = Decimal(allocation.amount)
+        events.append(
+            {
+                "id": f"rent-due:{period.id}:{allocation.tenant_user_id}",
+                "type": "rent_due",
+                "createdAt": datetime.combine(
+                    period.starts_on, datetime.min.time(), tzinfo=timezone.utc
+                ).isoformat(),
+                "title": f"Czynsz: {allocation.room_name}",
+                "amount": float(amount),
+                "actorName": allocation.tenant_name,
+                "details": [],
+                "isPaid": paid is not None,
+                "myImpact": float(
+                    rent_event_impact(amount, allocation.tenant_user_id, viewer_id, admin_id, 1)
+                ) if counts else 0.0,
+                "affectsBalance": counts,
+            }
+        )
+        if paid:
+            events.append(
+                {
+                    "id": f"rent-paid:{period.id}:{allocation.tenant_user_id}",
+                    "type": "rent_paid",
+                    "createdAt": paid.paid_at.isoformat(),
+                    "title": f"Opłacono czynsz: {allocation.room_name}",
+                    "amount": float(amount),
+                    "actorName": allocation.tenant_name,
+                    "details": [],
+                    "myImpact": float(
+                        rent_event_impact(amount, allocation.tenant_user_id, viewer_id, admin_id, -1)
+                    ) if counts else 0.0,
+                    "affectsBalance": counts,
+                }
+            )
+
+    for payment, rent_link in completed_transfers:
+        rent_amount = Decimal(rent_link.rent_amount) if rent_link else Decimal("0")
+        amount = Decimal(payment.amount)
+        expense_part = max(amount - rent_amount, Decimal("0"))
+        if payment.from_user_id == viewer_id:
+            transfer_impact = expense_part
+        elif payment.to_user_id == viewer_id:
+            transfer_impact = -expense_part
+        else:
+            transfer_impact = Decimal("0")
+        events.append(
+            {
+                "id": f"transfer:{payment.id}",
+                "type": "transfer",
+                "createdAt": payment.completed_at.isoformat(),
+                "title": "Zrealizowany przelew",
+                "amount": float(amount),
+                "actorName": f"{payment.from_name} → {payment.to_name}",
+                "details": [],
+                "rentAmount": float(rent_amount),
+                "expenseAmount": float(expense_part),
+                "myImpact": float(transfer_impact),
+                "affectsBalance": True,
+            }
+        )
+
+    for reading in meter_readings:
+        events.append(
+            {
+                "id": f"meter:{reading.id}",
+                "type": "meter_reading",
+                "createdAt": reading.created_at.isoformat(),
+                "title": reading.meter_name,
+                "amount": float(reading.value),
+                "unit": reading.unit,
+                "actorName": reading.recorded_by_name,
+                "details": [],
+                "myImpact": None,
+                "affectsBalance": False,
+            }
+        )
+
+    def event_sort_key(event: dict) -> tuple[float, str]:
+        timestamp = datetime.fromisoformat(event["createdAt"])
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        return timestamp.timestamp(), event["id"]
+
+    events.sort(key=event_sort_key, reverse=True)
+    has_more = len(events) > offset + limit
+    return {
+        "events": events[offset : offset + limit],
+        "limit": limit,
+        "offset": offset,
+        "hasMore": has_more,
+    }
+
+
+@app.post("/api/apartments/{apartment_id}/meter-readings", status_code=status.HTTP_201_CREATED)
+def create_meter_reading(
+    apartment_id: str,
+    data: CreateMeterReadingRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    require_member(db, apartment_id, current_user.id)
+    meter_name = data.meter_name.strip()
+    if not meter_name or len(meter_name) > 120:
+        raise HTTPException(
+            status_code=400,
+            detail="Nazwa licznika musi mieć od 1 do 120 znaków.",
+        )
+    units_by_type = {"electricity": "kWh", "water": "m³", "gas": "m³"}
+    unit = units_by_type.get(data.meter_type)
+    if not unit:
+        raise HTTPException(status_code=400, detail="Wybierz prawidłowy typ licznika.")
+    if not data.value.is_finite() or data.value < 0 or data.value > Decimal("99999999999.999"):
+        raise HTTPException(status_code=400, detail="Odczyt musi być nieujemną, prawidłową liczbą.")
+    if data.value != data.value.quantize(Decimal("0.001")):
+        raise HTTPException(
+            status_code=400,
+            detail="Odczyt może mieć maksymalnie trzy miejsca po przecinku.",
+        )
+
+    reading = MeterReading(
+        apartment_id=apartment_id,
+        meter_name=meter_name,
+        meter_type=data.meter_type,
+        value=data.value,
+        unit=unit,
+        recorded_by_user_id=current_user.id,
+        recorded_by_name=current_user.name,
+    )
+    db.add(reading)
+    db.commit()
+    db.refresh(reading)
+    return {
+        "id": reading.id,
+        "meterName": reading.meter_name,
+        "meterType": reading.meter_type,
+        "value": float(reading.value),
+        "unit": reading.unit,
+        "recordedBy": reading.recorded_by_name,
+        "createdAt": reading.created_at.isoformat(),
+    }
 
 
 @app.put("/api/apartments/{apartment_id}/rent/settings")

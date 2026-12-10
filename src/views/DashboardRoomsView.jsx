@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Card, PageHeader, Button, Input, Badge } from '../components/ui';
+import { HistoryView } from './HistoryView';
 
 export function DashboardRoomsView({ store }) {
   const {
@@ -1407,6 +1408,8 @@ export function DashboardRoomsView({ store }) {
           </Card>
         )}
       </div>
+
+      <HistoryView store={store} />
 
       {rentAssignmentPrompt && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">

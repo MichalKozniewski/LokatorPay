@@ -19,5 +19,8 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [react()],
+    build: {
+      target: 'es2022',
+    },
   };
 });

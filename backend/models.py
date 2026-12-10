@@ -7,6 +7,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -170,6 +171,7 @@ class Expense(Base):
     __tablename__ = "expenses"
     __table_args__ = (
         CheckConstraint("amount >= 0.01", name="ck_expense_amount_positive"),
+        Index("ix_expenses_apartment_created", "apartment_id", "created_at"),
     )
 
     id = Column(String(36), primary_key=True, default=new_id)
@@ -205,6 +207,7 @@ class TransferPayment(Base):
     __tablename__ = "transfer_payments"
     __table_args__ = (
         CheckConstraint("amount > 0", name="ck_transfer_payment_amount_positive"),
+        Index("ix_transfers_apartment_completed", "apartment_id", "completed_at"),
     )
 
     id = Column(String(36), primary_key=True, default=new_id)
@@ -234,3 +237,23 @@ class RentPaymentTransfer(Base):
     )
     tenant_user_id = Column(String(36), nullable=False)
     rent_amount = Column(Numeric(10, 2), nullable=False)
+
+
+class MeterReading(Base):
+    __tablename__ = "meter_readings"
+    __table_args__ = (
+        CheckConstraint("value >= 0", name="ck_meter_reading_value_nonnegative"),
+        Index("ix_meter_readings_apartment_created", "apartment_id", "created_at"),
+    )
+
+    id = Column(String(36), primary_key=True, default=new_id)
+    apartment_id = Column(
+        String(36), ForeignKey("apartments.id", ondelete="CASCADE"), nullable=False
+    )
+    meter_name = Column(String(120), nullable=False)
+    meter_type = Column(String(20), nullable=False)
+    value = Column(Numeric(14, 3), nullable=False)
+    unit = Column(String(10), nullable=False)
+    recorded_by_user_id = Column(String(36), nullable=False)
+    recorded_by_name = Column(String(120), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)

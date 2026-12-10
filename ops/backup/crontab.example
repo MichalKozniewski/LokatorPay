@@ -1,0 +1,5 @@
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Daily backup plus disposable-database restore verification at 02:15 server time.
+15 2 * * * /bin/bash /srv/lokatorpay/ops/backup/postgres-backup-and-verify.sh >> /var/log/lokatorpay/postgres-backup.log 2>&1

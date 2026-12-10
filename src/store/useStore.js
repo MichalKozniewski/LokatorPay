@@ -568,6 +568,33 @@ export function useStore() {
     setScopedData((prev) => ({ ...prev, ...updated }));
   };
 
+  const loadApartmentHistory = useCallback(
+    async ({ apartmentId = activeApartmentId, limit = 100, offset = 0 } = {}) => {
+      if (!apartmentId) throw new Error('Brak wybranego lokalu.');
+      const params = new URLSearchParams({
+        limit: String(limit),
+        offset: String(offset),
+      });
+      return apiFetch(`/api/apartments/${apartmentId}/history?${params}`);
+    },
+    [activeApartmentId, apiFetch]
+  );
+
+  const addMeterReading = useCallback(
+    async ({ meterName, meterType, value }) => {
+      if (!activeApartmentId) throw new Error('Brak wybranego lokalu.');
+      return apiFetch(`/api/apartments/${activeApartmentId}/meter-readings`, {
+        method: 'POST',
+        body: JSON.stringify({
+          meter_name: meterName,
+          meter_type: meterType,
+          value: Number(value),
+        }),
+      });
+    },
+    [activeApartmentId, apiFetch]
+  );
+
   return {
     session: token && user ? { token, user } : null,
     loading,
@@ -596,5 +623,7 @@ export function useStore() {
     updateExpense,
     setRentPayment,
     completeSuggestedTransfer,
+    loadApartmentHistory,
+    addMeterReading,
   };
 }

@@ -67,10 +67,37 @@ Tylko wskazany nadawca może oznaczyć aktualną propozycję jako zrealizowaną.
 
 Kod: algorytm, bilanse i endpoint potwierdzania w `backend/main.py`; trwały zapis potwierdzonych przelewów w modelu `TransferPayment` z `backend/models.py`; propozycje i historia w `src/views/DashboardRoomsView.jsx`; wywołanie API i odświeżanie stanu w `src/store/useStore.js`.
 
-W tym repozytorium polecenie startowe uruchamia `uvicorn main:app`, więc aktywna implementacja API znajduje się w `backend/main.py`. `backend/apartaments.py` jest niepodłączonym prototypem z danymi w pamięci i nie stanowi aktywnej ścieżki zaproszeń ani autoryzacji. Backend nie ma obecnie endpointów ani modeli dla liczników, więc ich izolacji nie można jeszcze potwierdzić.
+## Historia lokalu (FR-09, NFR-01, NFR-02)
+
+Widok „Historia lokalu” pokazuje chronologicznie wydatki wraz z podziałem na uczestników, naliczenia i opłacenia czynszu, zrealizowane przelewy oraz odczyty liczników. Historię pobiera stronicowany endpoint `GET /api/apartments/{apartment_id}/history` (limit 1–1000 wpisów); dostęp wymaga członkostwa w wskazanym lokalu. Odczyty prądu, wody i gazu można dodać w tym widoku. Są zapisywane z autorem i czasem odczytu, ale na razie nie zmieniają salda ani nie naliczają kosztów mediów.
+
+Kod: kontrola dostępu, pobieranie i składanie wpisów historii oraz zapis odczytów w `backend/main.py`; tabela odczytów i indeks po lokalu oraz dacie w `backend/models.py`; widok i stronicowanie w `src/views/HistoryView.jsx`; wywołania API w `src/store/useStore.js`.
+
+## Dostępność i przeglądarki (NFR-06, NFR-08)
+
+W kodzie aplikacji nie ma paywalla, płatnej subskrypcji ani dziennych kwotowych limitów dodawania wydatków, płatności czynszu, przelewów czy odczytów. Wydatki i odczyty są walidowane pod kątem poprawności danych, a nie liczby wpisów na dobę. Historia jest stronicowana po 50 wpisów w interfejsie; limit wielkości odpowiedzi API nie jest limitem dodawania wpisów.
+
+Konfiguracja Browserslist kieruje prefiksy CSS do dwóch ostatnich wersji Chrome, Firefox, Safari i Edge. Vite kompiluje JavaScript do ES2022, który jest obsługiwany przez te współczesne wersje. Build produkcyjny został zweryfikowany; pełne potwierdzenie NFR-06 wymaga dodatkowo uruchomienia testów funkcjonalnych w aktualnych wydaniach wszystkich czterech przeglądarek. Sam build nie zastępuje testu na ich silnikach.
+
+W tym repozytorium polecenie startowe uruchamia `uvicorn main:app`, więc aktywna implementacja API znajduje się w `backend/main.py`. `backend/apartaments.py` jest niepodłączonym prototypem z danymi w pamięci i nie stanowi aktywnej ścieżki zaproszeń ani autoryzacji.
 
 ## Konfiguracja produkcyjna
 
 Przed budowaniem frontendu ustaw `VITE_API_URL` na adres API HTTPS, np. `https://api.example.com`. Build produkcyjny przerwie się, jeśli adres jest brakujący lub używa HTTP.
 
 Backend wymaga `ENV=production`, `JWT_SECRET_KEY` oraz `FRONTEND_ORIGIN` z originem HTTPS. Za reverse proxy uruchom Uvicorn z obsługą nagłówków proxy ograniczoną do adresu zaufanego proxy, np. `--proxy-headers --forwarded-allow-ips=<adres-proxy>`. Nie wystawiaj bezpośrednio portu aplikacji do niezaufanej sieci.
+
+## Backup PostgreSQL i monitoring (NFR-03)
+
+Backend obsługuje PostgreSQL przez SQLAlchemy; dla tego trybu ustaw `DATABASE_URL=postgresql+psycopg://...`. Sterownik Psycopg jest deklarowany w `backend/requirements.txt`. Domyślna konfiguracja deweloperska nadal używa SQLite.
+
+Codzienny backup i test odtworzenia skonfigurowano dla crona Linux:
+
+1. Zainstaluj klienta PostgreSQL (`pg_dump`, `pg_restore`, `createdb`, `dropdb`, `psql`) w tej samej lub nowszej głównej wersji niż serwer.
+2. Skopiuj `ops/backup/postgres-backup.env.example` do `/etc/lokatorpay/postgres-backup.env`, ustaw połączenie, użytkowników i katalog backupów. Utwórz pliki `.pgpass` wskazane przez `PGPASSFILE` i `RESTORE_PGPASSFILE`, ogranicz je oraz plik konfiguracyjny do konta cron (`chmod 600`).
+3. Użytkownik `PGUSER` potrzebuje odczytu wszystkich tabel/sekwencji. Osobny `RESTORE_PGUSER` potrzebuje uprawnienia `CREATEDB`; skrypt tworzy tymczasową bazę, odtwarza do niej dump i sprawdza obecność tabel. Po teście usuwa bazę tymczasową; zachowuje 30 dni dumpów. Umieść katalog backupów na wolumenie odpornym na awarię serwera (np. zdalnie montowanym), nie tylko na tym samym dysku co PostgreSQL.
+4. Dostosuj ścieżkę instalacji i logu w `ops/backup/crontab.example`, utwórz katalog logów, a następnie zainstaluj wpis przez `crontab -e`. Skrypt zwraca błąd, gdy backup albo odtworzenie się nie powiedzie; obserwuj jego log i alarmuj przy niezerowym wyniku.
+
+Endpoint `GET /health` wykonuje `SELECT 1` na bazie i zwraca HTTP 200 tylko, gdy API i połączenie z DB działają; błąd połączenia zwraca HTTP 503 i jest logowany. Skonfiguruj zewnętrzny monitoring (np. UptimeRobot lub Better Stack) do sprawdzania publicznego adresu `https://<api>/health` co 5 minut i zachowuj miesięczny raport dostępności. Próg 99% oznacza maksymalnie około 7 godzin i 12 minut niedostępności w 30-dniowym miesiącu. Kod udostępnia endpoint i przykładowy cron, ale sam nie tworzy konta w zewnętrznym monitoringu ani nie może zagwarantować wyniku dostępności przed pomiarem na wdrożonym środowisku.
+
+W środowisku deweloperskim nie ma klienta PostgreSQL ani uruchomionego serwera PostgreSQL, więc nie wykonano tu rzeczywistego dumpu/restore ani nie zainstalowano crona. Przed uznaniem pierwszego kryterium za spełnione trzeba uruchomić skrypt na docelowym serwerze i sprawdzić log z udanym odtworzeniem. Drugie kryterium można potwierdzić dopiero po konfiguracji zewnętrznego monitoringu i zebraniu miesięcznego raportu.
