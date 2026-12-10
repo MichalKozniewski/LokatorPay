@@ -33,6 +33,7 @@ from models import (
     MeterReading,
 )
 from security import hash_password, verify_password, create_access_token, get_current_user
+
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="LokatorPay API", version="1.0.0")
@@ -40,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 ENV = os.getenv("ENV", "development").lower()
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
 
 @app.middleware("http")
 async def enforce_https_and_hsts(request: Request, call_next):
@@ -59,6 +61,7 @@ async def enforce_https_and_hsts(request: Request, call_next):
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
     return response
+
 
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").rstrip("/")
 parsed_frontend_origin = urlsplit(FRONTEND_ORIGIN)
@@ -1132,7 +1135,6 @@ def get_apartment_details(
     return serialize_apartment_state(db, apt, membership.role)
 
 
-@app.get("/api/apartments/{apartment_id}/history")
 def rent_event_impact(
     amount: Decimal, tenant_id: str, viewer_id: str, admin_id: str | None, sign: int
 ) -> Decimal:
@@ -1144,6 +1146,9 @@ def rent_event_impact(
     if viewer_id == admin_id:
         impact += amount
     return impact * sign
+
+
+@app.get("/api/apartments/{apartment_id}/history")
 def get_apartment_history(
     apartment_id: str,
     limit: int = 100,
@@ -1255,7 +1260,6 @@ def get_apartment_history(
 
     for allocation, period in rent_allocations:
         paid = rent_payments_by_tenant.get((period.id, allocation.tenant_user_id))
-        # Do salda wchodzi tylko bieżący okres (zgodnie z serialize_expense_state)
         counts = period.id == current_period_id
         amount = Decimal(allocation.amount)
         events.append(
